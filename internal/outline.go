@@ -1,19 +1,24 @@
 package internal
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
+	"github.com/yuin/goldmark/extension"
+	tableast "github.com/yuin/goldmark/extension/ast"
+	"github.com/yuin/goldmark/parser"
 	"github.com/yuin/goldmark/text"
+	"github.com/yuin/goldmark/util"
 )
 
 const (
 	outlineIndentUnit      = "\t" // one tab per indent level, matching Logseq's native format
 	outlineBullet          = "-"
 	outlineOrderedListProp = "logseq.order-list-type:: number"
-	// outlinePropertyPrefix is the indent for a block property line: tab(s) + 2 spaces.
-	outlinePropertySpaces = "  "
+	// Continuations (including block properties) start two spaces past the tabs.
+	outlineContinuationSpaces = "  "
 )
 
 // OutlineOptions configures the flat-Markdown-to-outline conversion.
@@ -71,22 +76,69 @@ type converter struct {
 	currentLevel int
 	sb           strings.Builder
 	keepBreaks   bool
+	tableLines   outlineTableLines
 }
 
 // convertOnce parses and converts a Markdown body (without frontmatter) to outline form.
 func convertOnce(body string, opts OutlineOptions) string {
 	source := []byte(body)
 	reader := text.NewReader(source)
-	doc := goldmark.DefaultParser().Parse(reader)
+	tableLines := make(outlineTableLines)
+	md := goldmark.DefaultParser()
+
+	const tablePriority = 200 // same priority as Goldmark's table extension
+	md.AddOptions(parser.WithParagraphTransformers(util.Prioritized(tableLines, tablePriority)))
+	doc := md.Parse(reader)
 
 	conv := &converter{ //nolint:exhaustruct_v5
 		source:     source,
 		keepBreaks: opts.KeepBreaks,
+		tableLines: tableLines,
 	}
 
 	_ = ast.Walk(doc, conv.walk)
 
 	return conv.sb.String()
+}
+
+// outlineTableLines retains the source lines that Goldmark's table transformer
+// consumes, including the delimiter and syntax that cell nodes do not retain.
+type outlineTableLines map[ast.Node][]text.Segment
+
+// Transform recognizes tables using Goldmark and saves their original lines.
+func (t outlineTableLines) Transform(node *ast.Paragraph, reader text.Reader, ctx parser.Context) {
+	const minTableLines = 2 // header and delimiter
+
+	lines := node.Lines()
+	if lines.Len() < minTableLines {
+		return
+	}
+
+	original := slices.Clone(lines.Sliced(0, lines.Len()))
+	parent, previous := node.Parent(), node.PreviousSibling()
+	extension.NewTableParagraphTransformer().Transform(node, reader, ctx)
+
+	var candidate ast.Node
+
+	switch {
+	case node.Parent() != nil:
+		candidate = node.NextSibling()
+	case previous != nil:
+		candidate = previous.NextSibling()
+	default:
+		candidate = parent.FirstChild()
+	}
+
+	if table, ok := candidate.(*tableast.Table); ok {
+		for idx, line := range original {
+			if line.Start == table.Pos() {
+				t[table] = original[idx:]
+				table.SetBlankPreviousLines(idx == 0 && node.HasBlankPreviousLines())
+
+				return
+			}
+		}
+	}
 }
 
 // walk is the goldmark AST visitor function.
@@ -98,9 +150,7 @@ func (c *converter) walk(node ast.Node, entering bool) (ast.WalkStatus, error) {
 		if entering {
 			heading := node.(*ast.Heading) //nolint:forcetypeassert
 
-			if c.keepBreaks && node.HasBlankPreviousLines() {
-				c.sb.WriteString(outlineLine(c.currentLevel, ""))
-			}
+			c.writeBlankBefore(node)
 
 			c.currentLevel = heading.Level
 			hashes := strings.Repeat("#", heading.Level)
@@ -112,9 +162,7 @@ func (c *converter) walk(node ast.Node, entering bool) (ast.WalkStatus, error) {
 
 	case ast.KindParagraph:
 		if entering {
-			if c.keepBreaks && node.HasBlankPreviousLines() {
-				c.sb.WriteString(outlineLine(c.currentLevel, ""))
-			}
+			c.writeBlankBefore(node)
 
 			paraText := c.inlineText(node)
 
@@ -127,10 +175,19 @@ func (c *converter) walk(node ast.Node, entering bool) (ast.WalkStatus, error) {
 			return ast.WalkSkipChildren, nil
 		}
 
+	case tableast.KindTable:
+		if entering {
+			c.writeBlankBefore(node)
+
+			c.writeTable(c.tableLines[node], false)
+
+			return ast.WalkSkipChildren, nil
+		}
+
 	case ast.KindList:
 		// Lists do not emit their own bullets; only list items do.
-		if entering && c.keepBreaks && node.HasBlankPreviousLines() {
-			c.sb.WriteString(outlineLine(c.currentLevel, ""))
+		if entering {
+			c.writeBlankBefore(node)
 		}
 
 	case ast.KindListItem:
@@ -150,6 +207,12 @@ func (c *converter) walk(node ast.Node, entering bool) (ast.WalkStatus, error) {
 	return ast.WalkContinue, nil
 }
 
+func (c *converter) writeBlankBefore(node ast.Node) {
+	if c.keepBreaks && node.HasBlankPreviousLines() {
+		c.sb.WriteString(outlineLine(c.currentLevel, ""))
+	}
+}
+
 // handleListItem emits the list item text and manages level for nested lists.
 // isOrdered indicates whether the parent list is an ordered list; when true, the
 // Logseq block property "logseq.order-list-type:: number" is written after the bullet
@@ -159,57 +222,102 @@ func (c *converter) walk(node ast.Node, entering bool) (ast.WalkStatus, error) {
 // The property line appears as a soft-line-break continuation inside the TextBlock.
 // We detect it directly in itemText to preserve it on re-parse (idempotency).
 func (c *converter) handleListItem(node ast.Node, isOrdered bool) {
-	itemText := c.listItemText(node)
-
-	// Detect property already present from a previous conversion pass.
-	bulletText, _, alreadyHasProp := strings.Cut(itemText, "\n")
-	emitProp := isOrdered || alreadyHasProp
-
-	nestedList := findNestedList(node)
-
-	c.sb.WriteString(outlineLine(c.currentLevel, bulletText))
-
-	if emitProp {
-		// Block property: tab(s) matching bullet level + 2 spaces, no "- " prefix.
-		indent := strings.Repeat(outlineIndentUnit, c.currentLevel) + outlinePropertySpaces
-		c.sb.WriteString(indent + outlineOrderedListProp + "\n")
+	firstBlock := listItemBlock(node)
+	if firstBlock != nil && firstBlock.Kind() == tableast.KindTable {
+		c.writeTable(c.tableLines[firstBlock], isOrdered)
+	} else {
+		c.writeListItem(c.listItemText(firstBlock), isOrdered)
 	}
 
-	if nestedList != nil {
-		c.currentLevel++
-		c.walkNestedList(nestedList)
-		c.currentLevel--
+	c.currentLevel++
+	c.writeListChildren(node, firstBlock)
+	c.currentLevel--
+}
+
+// writeListItem preserves the ordered-list property on a second conversion.
+func (c *converter) writeListItem(itemText string, isOrdered bool) {
+	bulletText, _, alreadyHasProp := strings.Cut(itemText, "\n")
+	c.sb.WriteString(outlineLine(c.currentLevel, bulletText))
+
+	if isOrdered || alreadyHasProp {
+		c.sb.WriteString(c.continuationIndent() + outlineOrderedListProp + "\n")
 	}
 }
 
-// findNestedList returns the first *ast.List child of a list item, or nil.
-func findNestedList(item ast.Node) *ast.List {
+// writeTable puts the header on the bullet and keeps each continuation in the block.
+func (c *converter) writeTable(lines []text.Segment, isOrdered bool) {
+	if len(lines) == 0 {
+		return
+	}
+
+	indent := c.continuationIndent()
+
+	var row string
+
+	for idx, line := range lines {
+		row = strings.TrimRight(string(line.Value(c.source)), "\r\n")
+		if idx == 0 {
+			// Extra spaces after a list marker affect Goldmark's continuation indent.
+			c.sb.WriteString(outlineLine(c.currentLevel, strings.TrimLeft(row, " \t")))
+		} else {
+			c.sb.WriteString(indent + row + "\n")
+		}
+	}
+
+	if isOrdered && row != outlineOrderedListProp {
+		c.sb.WriteString(indent + outlineOrderedListProp + "\n")
+	}
+}
+
+func (c *converter) continuationIndent() string {
+	return strings.Repeat(outlineIndentUnit, c.currentLevel) + outlineContinuationSpaces
+}
+
+// writeListChildren emits child tables and the first nested list in source order.
+func (c *converter) writeListChildren(item, firstBlock ast.Node) {
+	wroteList := false
+
 	for child := item.FirstChild(); child != nil; child = child.NextSibling() {
-		if list, ok := child.(*ast.List); ok {
-			return list
+		switch block := child.(type) {
+		case *ast.List:
+			if !wroteList {
+				c.walkNestedList(block)
+
+				wroteList = true
+			}
+		case *tableast.Table:
+			if child != firstBlock {
+				c.writeTable(c.tableLines[child], false)
+			}
+		}
+	}
+}
+
+// listItemBlock returns the first block used for the bullet text.
+func listItemBlock(item ast.Node) ast.Node {
+	for child := item.FirstChild(); child != nil; child = child.NextSibling() {
+		switch child.Kind() {
+		case ast.KindParagraph, ast.KindTextBlock, ast.KindHeading, tableast.KindTable:
+			return child
 		}
 	}
 
 	return nil
 }
 
-// listItemText extracts the text content from a list item's first paragraph or inline block.
-func (c *converter) listItemText(item ast.Node) string {
-	for child := item.FirstChild(); child != nil; child = child.NextSibling() {
-		switch child.Kind() {
-		case ast.KindParagraph, ast.KindTextBlock:
-			return strings.TrimRight(c.inlineText(child), "\n")
-
-		case ast.KindHeading:
-			// A heading nested inside a list item (e.g. idempotency re-parse of "- # Header").
-			heading := child.(*ast.Heading) //nolint:forcetypeassert
-			hashes := strings.Repeat("#", heading.Level)
-
-			return hashes + " " + strings.TrimRight(c.inlineText(child), "\n")
-		}
+// listItemText extracts the text of a list item's first text or heading block.
+func (c *converter) listItemText(block ast.Node) string {
+	if block == nil {
+		return ""
 	}
 
-	return ""
+	if heading, ok := block.(*ast.Heading); ok {
+		hashes := strings.Repeat("#", heading.Level)
+
+		return hashes + " " + strings.TrimRight(c.inlineText(block), "\n")
+	}
+
+	return strings.TrimRight(c.inlineText(block), "\n")
 }
 
 // walkNestedList recursively processes a nested list and its items.
