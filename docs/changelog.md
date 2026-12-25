@@ -1,3 +1,9 @@
+# Unreleased
+
+### Bug Fixes
+
+- **outline:** keep each Markdown table in a single Logseq block.
+
 # [0.8.0](https://github.com/andreoliwa/logseq-doctor/compare/v0.7.0...v0.8.0) (2026-05-31)
 
 ### Bug Fixes

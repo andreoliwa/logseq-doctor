@@ -222,3 +222,74 @@ func TestFlatMarkdownToOutlineIdempotency(t *testing.T) {
 		})
 	}
 }
+
+func TestFlatMarkdownToOutlineTables(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "standalone table",
+			input: "| Name | Value |\n| ---- | ----- |\n| a    | 1     |\n| b    | 2     |\n",
+			want:  "- | Name | Value |\n  | ---- | ----- |\n  | a    | 1     |\n  | b    | 2     |\n",
+		},
+		{
+			name:  "table under a heading preserves alignment and markup",
+			input: "# Header\n\nBefore\n\nA | B\n:-- | --:\n**a** | `x\\|y`\n\nAfter\n",
+			want:  "- # Header\n\t- Before\n\t- A | B\n\t  :-- | --:\n\t  **a** | `x\\|y`\n\t- After\n",
+		},
+		{
+			name:  "header and delimiter are enough, even without a final newline",
+			input: "| A | B |\r\n|---|---|",
+			want:  "- | A | B |\n  |---|---|\n",
+		},
+		{
+			name:  "prose before the header stays separate without a blank line",
+			input: "Before\n  | A | B |\r\n | :--- | ---: |\r\n  | x |   |  \r\n",
+			want:  "- Before\n- | A | B |\n   | :--- | ---: |\n    | x |   |  \n",
+		},
+		{
+			name:  "pipe prose without a delimiter stays separate",
+			input: "a | b\nordinary prose\n",
+			want:  "- a | b\n- ordinary prose\n",
+		},
+		{
+			name:  "table in an existing nested outline",
+			input: "- Parent\n\t- | A | B |\n\t  |---|---|\n\t  | x | y |\n\t- Next\n",
+			want:  "- Parent\n\t- | A | B |\n\t  |---|---|\n\t  | x | y |\n\t- Next\n",
+		},
+		{
+			name:  "table below a list item paragraph keeps its parent",
+			input: "- Parent\n\n  | A | B |\n  |---|---|\n  | x | y |\n",
+			want:  "- Parent\n\t- | A | B |\n\t  |---|---|\n\t  | x | y |\n",
+		},
+		{
+			name:  "table as a numbered item",
+			input: "1. | A | B |\n   |---|---|\n   | x | y |\n2. Next\n",
+			want: "- | A | B |\n  |---|---|\n  | x | y |\n" +
+				"  logseq.order-list-type:: number\n- Next\n  logseq.order-list-type:: number\n",
+		},
+		{
+			name:  "table within a quote remains an intact flattened block",
+			input: "> | A | B |\n> |---|---|\n> | x | y |\n",
+			want:  "- | A | B |\n  |---|---|\n  | x | y |\n",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := internal.OutlineOptions{}
+			got := internal.FlatMarkdownToOutline(tc.input, opts)
+			assert.Equal(t, tc.want, got)
+			assert.Equal(t, tc.want, internal.FlatMarkdownToOutline(tc.want, opts), "second pass")
+		})
+	}
+}
+
+func TestFlatMarkdownToOutlineTableKeepBreaks(t *testing.T) {
+	input := "Before\n\n| A | B |\n|---|---|\n| x | y |\n\nAfter\n"
+	want := "- \n- Before\n- \n- | A | B |\n  |---|---|\n  | x | y |\n- \n- After\n"
+
+	assert.Equal(t, want, internal.FlatMarkdownToOutline(input, internal.OutlineOptions{KeepBreaks: true}))
+}
