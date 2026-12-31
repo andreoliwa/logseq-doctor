@@ -3,7 +3,7 @@ module github.com/andreoliwa/logseq-doctor
 go 1.26.0
 
 require (
-	fyne.io/systray v1.12.2
+	fyne.io/systray v1.12.3
 	github.com/andreoliwa/logseq-go/v2 v2.0.0
 	github.com/charmbracelet/lipgloss v1.1.1
 	github.com/fatih/color v1.19.0
